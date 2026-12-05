@@ -11,3 +11,9 @@ Aplicação desktop em Python (`tkinter` + `sqlite3`) desenvolvida para apoiar o
 ## Como Executar Localmente
 ```bash
 python prototipo.py
+
+## Acesso do administrador (somente para avaliação)
+Na tela inicial, clique em "Entrar Proprietario".
+Senha: projetocod
+
+Os dados do banco são fictícios.
