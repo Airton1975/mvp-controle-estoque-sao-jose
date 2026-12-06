@@ -1,6 +1,6 @@
 # MVP Controle de Estoque Local — Casa dos Parafusos e Ferragens São José
 
-Aplicação desktop em Python (`tkinter` + `sqlite3`) desenvolvida para apoiar o controle de produtos, movimentações de entrada e saída, alertas de estoque mínimo e backup local da **Casa dos Parafusos e Ferragens São José** (Vila Arens – Jundiaí/SP).
+Aplicação desktop em Python (`tkinter` + `sqlite3`) desenvolvida para apoiar o controle de produtos, movimentações de entrada e saída, alertas de estoque mínimo e backup local da **Casa dos Parafusos e Ferragens São José*
 
 ## Funcionalidades Principais
 - **Tela 1 — Consulta e Filtro:** Busca por código ou nome, filtro rápido de itens em estoque mínimo (`[!] ESTOQUE MINIMO`) e seleção de item.
@@ -11,3 +11,9 @@ Aplicação desktop em Python (`tkinter` + `sqlite3`) desenvolvida para apoiar o
 ## Como Executar Localmente
 ```bash
 python prototipo.py
+
+## Acesso do administrador (somente para avaliação)
+Na tela inicial, clique em "Entrar Proprietario".
+Senha: projetocod
+
+Os dados do banco são fictícios.
