@@ -1,0 +1,32 @@
+name: CI - Testes do MVP
+
+on:
+  push:
+    branches: [main, melhorias-mvp]
+  pull_request:
+    branches: [main]
+
+jobs:
+  testes:
+    runs-on: windows-latest
+
+    steps:
+      - name: Baixar o codigo
+        uses: actions/checkout@v4
+
+      - name: Configurar o Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar o coverage
+        run: python -m pip install coverage
+
+      - name: Build (verificar a sintaxe)
+        run: python -m py_compile prototipo.py test_prototipo.py
+
+      - name: Executar os testes
+        run: python -m coverage run -m unittest -v test_prototipo
+
+      - name: Relatorio de cobertura
+        run: python -m coverage report -m --include=prototipo.py

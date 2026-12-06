@@ -1,18 +1,95 @@
+import hashlib
+import hmac
 import os
+import secrets
 import shutil
 import sqlite3
+import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
 
 # =====================================================================
-# CAMADA DE PERSISTÊNCIA E DADOS FICTÍCIOS (SQLite Local)
+# CAMADA DE SEGURANÇA E AUTENTICAÇÃO (RNF01 — PBKDF2-HMAC-SHA256)
+# =====================================================================
+class GerenciadorSeguranca:
+    """Gerencia hash PBKDF2-HMAC-SHA256 com salt, sessão em memória e bloqueio progressivo."""
+
+    ITERACOES_PBKDF2 = 260_000
+    MAX_TENTATIVAS = 3
+    PAUSA_BASE_SEGUNDOS = 15
+
+    def __init__(self):
+        self.usuario_autenticado = None
+        self.perfil_ativo = "OPERADOR_BALCAO"
+        self.tentativas_falhas = 0
+        self.bloqueado_ate = 0.0
+
+    @classmethod
+    def gerar_hash_senha(cls, senha_plana: str, salt_bytes: bytes = None):
+        """Gera salt aleatório (secrets.token_bytes) e hash unidirecional PBKDF2-HMAC-SHA256."""
+        if salt_bytes is None:
+            salt_bytes = secrets.token_bytes(16)
+        dk = hashlib.pbkdf2_hmac(
+            "sha256",
+            senha_plana.encode("utf-8"),
+            salt_bytes,
+            cls.ITERACOES_PBKDF2,
+        )
+        return salt_bytes.hex(), dk.hex()
+
+    @classmethod
+    def verificar_senha(cls, senha_plana: str, salt_hex: str, hash_hex: str) -> bool:
+        """Compara o hash derivado em tempo constante usando hmac.compare_digest."""
+        try:
+            salt_bytes = bytes.fromhex(salt_hex)
+            _, hash_calculado = cls.gerar_hash_senha(senha_plana, salt_bytes)
+            return hmac.compare_digest(hash_calculado, hash_hex)
+        except ValueError:
+            return False
+
+    def esta_autenticado_admin(self) -> bool:
+        """Verifica se há sessão ativa de proprietário/administrador em memória."""
+        return self.usuario_autenticado is not None and self.perfil_ativo == "PROPRIETARIO"
+
+    def tempo_restante_bloqueio(self) -> int:
+        """Retorna quantos segundos faltam caso haja bloqueio temporário por tentativas falhas."""
+        restante = int(self.bloqueado_ate - time.time())
+        return max(0, restante)
+
+    def registrar_falha_login(self):
+        """Incrementa falhas e aplica pausa progressiva após tentativas consecutivas inválidas."""
+        self.tentativas_falhas += 1
+        if self.tentativas_falhas >= self.MAX_TENTATIVAS:
+            multiplicador = self.tentativas_falhas - self.MAX_TENTATIVAS + 1
+            self.bloqueado_ate = time.time() + (self.PAUSA_BASE_SEGUNDOS * multiplicador)
+
+    def iniciar_sessao_admin(self, usuario: str):
+        """Ativa sessão administrativa em memória e zera contador de falhas."""
+        self.usuario_autenticado = usuario
+        self.perfil_ativo = "PROPRIETARIO"
+        self.tentativas_falhas = 0
+        self.bloqueado_ate = 0.0
+
+    def encerrar_sessao(self):
+        """Limpa os dados da sessão administrativa em memória imediatamente."""
+        self.usuario_autenticado = None
+        self.perfil_ativo = "OPERADOR_BALCAO"
+
+
+# =====================================================================
+# CAMADA DE PERSISTÊNCIA E REGRAS DE NEGÓCIO (RNF02 — SQLite Parametrizado)
 # =====================================================================
 class RepositorioEstoque:
-    """Gerencia o banco SQLite local em arquivo único com dados fictícios."""
+    """Gerencia o banco SQLite local com consultas parametrizadas e autorização por operação."""
 
-    def __init__(self, caminho_db="prototipo_loja_parafusos.db"):
+    LIMITE_CODIGO = 20
+    LIMITE_NOME = 80
+    LIMITE_OBSERVACAO = 120
+
+    def __init__(self, seguranca: GerenciadorSeguranca, caminho_db="prototipo_loja_parafusos.db"):
+        self.seguranca = seguranca
         self.caminho_db = caminho_db
         self._inicializar_banco()
 
@@ -21,9 +98,19 @@ class RepositorioEstoque:
         return sqlite3.connect(self.caminho_db)
 
     def _inicializar_banco(self):
-        """Cria as tabelas e popula registros fictícios caso estejam vazias."""
+        """Cria tabelas (incluindo usuarios_admin sem credencial hardcoded) e dados fictícios."""
         with self._conectar() as conn:
             cursor = conn.cursor()
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS usuarios_admin (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    usuario TEXT NOT NULL UNIQUE,
+                    perfil TEXT NOT NULL,
+                    salt_hex TEXT NOT NULL,
+                    hash_hex TEXT NOT NULL,
+                    criado_em TEXT NOT NULL
+                )
+            """)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS produtos (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,37 +166,154 @@ class RepositorioEstoque:
                 """, movs_ficticias)
             conn.commit()
 
-    def listar_produtos(self, termo_busca="", apenas_alerta=False):
-        """Consulta produtos filtrando por código/nome e opcionalmente por estoque baixo."""
-        termo = f"%{termo_busca.strip()}%"
+    def possui_proprietario_cadastrado(self) -> bool:
+        """Verifica se já existe senha de proprietário definida localmente (sem credencial hardcoded)."""
         with self._conectar() as conn:
             cursor = conn.cursor()
-            if apenas_alerta:
-                cursor.execute("""
-                    SELECT codigo, nome, preco_unitario, estoque_atual, estoque_minimo
-                    FROM produtos
-                    WHERE ativo = 1
-                      AND estoque_atual <= estoque_minimo
-                      AND (codigo LIKE ? OR nome LIKE ?)
-                    ORDER BY codigo ASC
-                """, (termo, termo))
-            else:
-                cursor.execute("""
-                    SELECT codigo, nome, preco_unitario, estoque_atual, estoque_minimo
-                    FROM produtos
-                    WHERE ativo = 1
-                      AND (codigo LIKE ? OR nome LIKE ?)
-                    ORDER BY codigo ASC
-                """, (termo, termo))
-            return cursor.fetchall()
+            cursor.execute("SELECT COUNT(*) FROM usuarios_admin WHERE perfil = ?", ("PROPRIETARIO",))
+            return cursor.fetchone()[0] > 0
+
+    def configurar_senha_proprietario(self, usuario: str, senha: str, confirmacao: str):
+        """Define a senha inicial do proprietário armazenando apenas salt + PBKDF2-HMAC-SHA256."""
+        usuario_limpo = usuario.strip().lower()
+        if not usuario_limpo or len(usuario_limpo) > 30:
+            return False, "Informe um nome de usuario valido (ate 30 caracteres)."
+        if len(senha) < 6:
+            return False, "Por seguranca (RNF01), a senha deve ter pelo menos 6 caracteres."
+        if senha != confirmacao:
+            return False, "A confirmacao nao confere com a senha digitada."
+        if self.possui_proprietario_cadastrado():
+            return False, "Ja existe um proprietario configurado neste banco local."
+
+        salt_hex, hash_hex = self.seguranca.gerar_hash_senha(senha)
+        agora = datetime.now().strftime("%d/%m/%Y %H:%M")
+        with self._conectar() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO usuarios_admin (usuario, perfil, salt_hex, hash_hex, criado_em)
+                VALUES (?, ?, ?, ?, ?)
+            """, (usuario_limpo, "PROPRIETARIO", salt_hex, hash_hex, agora))
+            conn.commit()
+
+        self.seguranca.iniciar_sessao_admin(usuario_limpo)
+        return True, f"Senha do proprietario '{usuario_limpo}' configurada com PBKDF2-HMAC-SHA256 e sessao liberada."
+
+    def autenticar_proprietario(self, senha: str):
+        """Valida a senha informada contra o hash armazenado no SQLite com bloqueio progressivo."""
+        segundos_bloqueio = self.seguranca.tempo_restante_bloqueio()
+        if segundos_bloqueio > 0:
+            return False, f"Acesso temporariamente pausado por tentativas invalidas. Aguarde {segundos_bloqueio}s."
+
+        with self._conectar() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT usuario, salt_hex, hash_hex FROM usuarios_admin WHERE perfil = ? LIMIT 1",
+                ("PROPRIETARIO",),
+            )
+            registro = cursor.fetchone()
+
+        if not registro:
+            return False, "Nenhum proprietario configurado. Defina uma senha administrativa primeiro."
+
+        usuario_db, salt_hex, hash_hex = registro
+        if self.seguranca.verificar_senha(senha, salt_hex, hash_hex):
+            self.seguranca.iniciar_sessao_admin(usuario_db)
+            return True, f"Sessao administrativa liberada para '{usuario_db}'."
+
+        self.seguranca.registrar_falha_login()
+        segundos_bloqueio = self.seguranca.tempo_restante_bloqueio()
+        if segundos_bloqueio > 0:
+            return False, f"Senha incorreta. Bloqueio preventivo ativado por {segundos_bloqueio} segundos."
+        return False, "Senha incorreta. Tente novamente ou mantenha a sessao em modo balcao."
+
+    def alterar_senha_proprietario(self, senha_atual: str, nova_senha: str, confirmacao: str):
+        """Troca a senha do proprietario, exigindo sessao ativa e a senha atual (RNF01)."""
+        if not self.seguranca.esta_autenticado_admin():
+            return False, "Acesso negado (RNF01): entre como Proprietario para alterar a senha."
+        segundos = self.seguranca.tempo_restante_bloqueio()
+        if segundos > 0:
+            return False, f"Acesso temporariamente pausado por tentativas invalidas. Aguarde {segundos}s."
+
+        usuario = self.seguranca.usuario_autenticado
+        with self._conectar() as conn:
+            registro = conn.execute(
+                "SELECT salt_hex, hash_hex FROM usuarios_admin WHERE usuario = ?", (usuario,)
+            ).fetchone()
+        if not registro or not self.seguranca.verificar_senha(senha_atual, *registro):
+            self.seguranca.registrar_falha_login()
+            return False, "Senha atual incorreta."
+        if len(nova_senha) < 6:
+            return False, "A nova senha deve ter pelo menos 6 caracteres."
+        if nova_senha != confirmacao:
+            return False, "A confirmacao nao confere com a nova senha."
+        if nova_senha == senha_atual:
+            return False, "A nova senha deve ser diferente da atual."
+
+        salt_hex, hash_hex = self.seguranca.gerar_hash_senha(nova_senha)
+        with self._conectar() as conn:
+            conn.execute(
+                "UPDATE usuarios_admin SET salt_hex = ?, hash_hex = ? WHERE usuario = ?",
+                (salt_hex, hash_hex, usuario),
+            )
+        self.seguranca.iniciar_sessao_admin(usuario)
+        return True, "Senha do proprietario alterada com sucesso."
+
+    def excluir_produto(self, codigo):
+        """Remove o produto do cadastro, mantendo o historico (restrito ao proprietario)."""
+        if not self.seguranca.esta_autenticado_admin():
+            return False, "Acesso negado (RNF01): apenas o Proprietario pode excluir produtos."
+        try:
+            with self._conectar() as conn:
+                linha = conn.execute(
+                    "SELECT nome, estoque_atual FROM produtos WHERE codigo = ?", (codigo,)
+                ).fetchone()
+                if not linha:
+                    return False, f"Produto '{codigo}' nao encontrado."
+                nome, estoque = linha
+                conn.execute("DELETE FROM produtos WHERE codigo = ?", (codigo,))
+                conn.execute("""
+                    INSERT INTO movimentacoes
+                    (codigo_produto, nome_produto, tipo_movimento, quantidade, estoque_resultante, observacao, data_hora)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (codigo, nome, "EXCLUSAO", estoque, 0, "Produto excluido do cadastro",
+                      datetime.now().strftime("%d/%m/%Y %H:%M")))
+            return True, f"Produto {codigo} ({nome}) excluido. O codigo pode ser cadastrado novamente."
+        except sqlite3.Error:
+            return False, "Nao foi possivel excluir o produto no banco local."
+
+    def listar_produtos(self, termo_busca="", apenas_alerta=False):
+        """Consulta produtos por codigo/nome, com as palavras em qualquer ordem."""
+        palavras = termo_busca.strip()[:self.LIMITE_NOME].split()
+        condicoes = ["ativo = 1"]
+        parametros = []
+        if apenas_alerta:
+            condicoes.append("estoque_atual <= estoque_minimo")
+        for palavra in palavras:
+            condicoes.append("(codigo LIKE ? OR nome LIKE ?)")
+            parametros += [f"%{palavra}%", f"%{palavra}%"]
+        # Apenas trechos fixos entram no SQL; o texto digitado vai como parametro (RNF02)
+        with self._conectar() as conn:
+            return conn.execute(
+                "SELECT codigo, nome, preco_unitario, estoque_atual, estoque_minimo "
+                f"FROM produtos WHERE {' AND '.join(condicoes)} ORDER BY codigo ASC",
+                parametros,
+            ).fetchall()
 
     def cadastrar_produto(self, codigo, nome, preco_unitario, estoque_inicial, estoque_minimo):
-        """Cadastra novo produto com validação explícita de regras."""
+        """Cadastra novo produto exigindo sessão autenticada do proprietário (RNF01 / RNF02)."""
+        if not self.seguranca.esta_autenticado_admin():
+            return False, "Acesso negado (RNF01): desbloqueie a Sessao do Proprietario para cadastrar novos produtos."
+
         codigo_limpo = codigo.strip().upper()
         nome_limpo = nome.strip()
 
         if not codigo_limpo or not nome_limpo:
             return False, "Informe o codigo e o nome do produto antes de confirmar."
+        if len(codigo_limpo) > self.LIMITE_CODIGO or len(nome_limpo) > self.LIMITE_NOME:
+            return (
+                False,
+                f"Limite de texto excedido (RNF02): codigo ate {self.LIMITE_CODIGO} e nome ate {self.LIMITE_NOME} caracteres.",
+            )
         if preco_unitario < 0:
             return False, "O preco unitario nao pode ser negativo. Informe um valor igual ou maior que 0,00."
         if estoque_inicial < 0 or estoque_minimo < 0:
@@ -130,15 +334,66 @@ class RepositorioEstoque:
         except sqlite3.Error:
             return False, "Nao foi possivel concluir o cadastro no banco local. Verifique os campos e tente novamente."
 
+    def atualizar_preco_e_minimo(self, codigo, novo_preco, novo_estoque_minimo):
+        """Atualiza preço unitário e estoque mínimo de produto existente (restrito ao proprietário)."""
+        if not self.seguranca.esta_autenticado_admin():
+            return False, "Acesso negado (RNF01): apenas o Proprietario autenticado pode alterar preco ou estoque minimo."
+
+        codigo_limpo = codigo.strip().upper()
+        if not codigo_limpo:
+            return False, "Selecione um produto cadastrado antes de salvar a alteracao de preco."
+        if novo_preco < 0:
+            return False, "O preco unitario nao pode ser negativo. Informe um valor igual ou maior que 0,00."
+        if novo_estoque_minimo < 0:
+            return False, "O estoque minimo deve ser maior ou igual a zero."
+
+        try:
+            with self._conectar() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT nome, preco_unitario, estoque_atual FROM produtos WHERE codigo = ? AND ativo = 1",
+                    (codigo_limpo,),
+                )
+                linha = cursor.fetchone()
+                if not linha:
+                    return False, f"Produto '{codigo_limpo}' nao encontrado."
+
+                nome_prod, preco_antigo, estoque_atual = linha
+                cursor.execute(
+                    "UPDATE produtos SET preco_unitario = ?, estoque_minimo = ? WHERE codigo = ?",
+                    (novo_preco, novo_estoque_minimo, codigo_limpo),
+                )
+                data_hora = datetime.now().strftime("%d/%m/%Y %H:%M")
+                obs = f"Reajuste preco: R$ {preco_antigo:.2f} -> R$ {novo_preco:.2f} | Min: {novo_estoque_minimo}"
+                cursor.execute("""
+                    INSERT INTO movimentacoes
+                    (codigo_produto, nome_produto, tipo_movimento, quantidade, estoque_resultante, observacao, data_hora)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (codigo_limpo, nome_prod, "AJUSTE", 0, estoque_atual, obs[:self.LIMITE_OBSERVACAO], data_hora))
+                conn.commit()
+            return (
+                True,
+                f"Preco de {codigo_limpo} ({nome_prod}) atualizado de R$ {preco_antigo:.2f} para R$ {novo_preco:.2f} "
+                f"(Estoque min.: {novo_estoque_minimo} un.).",
+            )
+        except sqlite3.Error:
+            return False, "Nao foi possivel atualizar o preco do produto no banco local."
+
     def registrar_movimentacao(self, codigo, tipo_movimento, quantidade, observacao):
-        """Registra ENTRADA ou SAIDA atualizando o estoque_atual e o histórico."""
+        """Registra SAIDA (balcão) ou ENTRADA (restrita ao proprietário) validando regras."""
         tipo = tipo_movimento.strip().upper()
-        obs_limpa = observacao.strip() or "Registro operacional"
+        obs_limpa = (observacao.strip() or "Registro operacional")[:self.LIMITE_OBSERVACAO]
 
         if not codigo:
             return False, "Selecione um produto valido para registrar a movimentacao."
         if tipo not in ("ENTRADA", "SAIDA"):
-            return False, "Escolha o tipo de movimentacao como ENTRADA ou SAIDA."
+            return False, "Escolha o tipo de movimentacao como SAIDA ou ENTRADA."
+        if tipo == "ENTRADA" and not self.seguranca.esta_autenticado_admin():
+            return (
+                False,
+                "Acesso negado (RNF01): entrada de mercadorias compradas exige Sessao do Proprietario. "
+                "No balcao apenas SAIDA (venda) e permitida.",
+            )
         if quantidade <= 0:
             return False, "A quantidade deve ser maior que zero. Informe um numero inteiro positivo."
 
@@ -192,7 +447,10 @@ class RepositorioEstoque:
             return False, "Nao foi possivel registrar a movimentacao no banco local. Tente novamente."
 
     def executar_backup_local(self):
-        """Gera cópia local do arquivo .db na pasta de backups do projeto."""
+        """Gera cópia local do arquivo .db exigindo sessão autenticada do proprietário (RNF01)."""
+        if not self.seguranca.esta_autenticado_admin():
+            return False, "Acesso negado (RNF01): apenas o Proprietario autenticado pode executar o backup local."
+
         try:
             pasta_backup = os.path.join(os.path.dirname(os.path.abspath(self.caminho_db)), "backups_locais")
             os.makedirs(pasta_backup, exist_ok=True)
@@ -226,16 +484,113 @@ class RepositorioEstoque:
 
 
 # =====================================================================
-# APLICAÇÃO DESKTOP COM 3 TELAS E RECURSOS DE ACESSIBILIDADE
+# CAMPO DE BUSCA DE PRODUTO (mesmo padrao da busca da Tela 1)
+# =====================================================================
+class BuscaProduto(tk.Frame):
+    """Caixa de digitacao igual a da Tela 1, com os resultados filtrados logo abaixo."""
+
+    def __init__(self, pai, app, ao_escolher=None, linhas=3):
+        super().__init__(pai, bg=app.bg_card)
+        self.app = app
+        self.ao_escolher = ao_escolher
+        self.produtos = []
+        self.codigo = None
+        self.rotulo = None  # texto exibido na caixa quando um item e escolhido
+
+        tk.Label(self, text="Buscar produto (codigo ou nome):",
+                 font=("Segoe UI", app.tamanho_fonte, "bold"),
+                 bg=app.bg_card, fg=app.fg_texto).pack(anchor="w", pady=(4, 0))
+
+        self.var_busca = tk.StringVar()
+        entrada = tk.Entry(self, textvariable=self.var_busca, font=("Segoe UI", app.tamanho_fonte),
+                           width=28, relief="solid", bd=2, takefocus=True)
+        entrada.pack(fill="x", ipady=4)
+        self.entrada = entrada
+        entrada.bind("<KeyRelease>", lambda _e: self.atualizar(self.codigo))
+        entrada.bind("<Return>", self._ao_enter)
+        entrada.bind("<FocusIn>", lambda _e: entrada.after_idle(lambda: entrada.select_range(0, "end")))
+
+        quadro = tk.Frame(self, bg=app.bg_card)
+        quadro.pack(fill="x", pady=(4, 2))
+        self.lista = tk.Listbox(quadro, font=("Segoe UI", app.tamanho_fonte), height=linhas,
+                                relief="solid", bd=1, exportselection=False, activestyle="none",
+                                selectbackground=app.cor_primaria, selectforeground="#FFFFFF")
+        rolagem = ttk.Scrollbar(quadro, orient="vertical", command=self.lista.yview)
+        self.lista.configure(yscrollcommand=rolagem.set)
+        rolagem.pack(side="right", fill="y")
+        self.lista.pack(side="left", fill="x", expand=True)
+        self.lista.bind("<<ListboxSelect>>", self._ao_clicar)
+
+    def atualizar(self, alvo=None):
+        """Filtra a lista; marca o produto alvo ou o unico resultado encontrado."""
+        anterior = self.codigo
+        termo = self.var_busca.get()
+        if self.rotulo and termo == self.rotulo:
+            # A caixa mostra o item escolhido: lista tudo e mantem a marcacao
+            termo = ""
+            alvo = self.codigo
+        self.produtos = self.app.repo.listar_produtos(termo)
+        self.lista.delete(0, "end")
+        for codigo, nome, preco, estoque, _ in self.produtos:
+            self.lista.insert("end", f"{codigo} - {nome} (R$ {preco:.2f} | Est: {estoque} un.)")
+        codigos = [p[0] for p in self.produtos]
+        if alvo in codigos:
+            indice = codigos.index(alvo)
+        elif len(codigos) == 1:
+            indice = 0
+        else:
+            self.codigo = None
+            if anterior and self.ao_escolher:
+                self.ao_escolher()
+            return
+        self.codigo = codigos[indice]
+        self.lista.selection_set(indice)
+        self.lista.see(indice)
+        if self.ao_escolher:
+            self.ao_escolher()
+
+    def _ao_clicar(self, _event=None):
+        selecao = self.lista.curselection()
+        if not selecao:
+            return
+        self.escolher(self.produtos[selecao[0]][0])
+
+    def _ao_enter(self, _event=None):
+        if self.codigo:
+            self.escolher(self.codigo)
+
+    def escolher(self, codigo):
+        """Marca o produto e escreve o codigo e o nome dele na caixa de busca."""
+        produto = next((p for p in self.app.repo.listar_produtos() if p[0] == codigo), None)
+        if not produto:
+            return
+        self.codigo = codigo
+        self.app.produto_selecionado = codigo
+        self.rotulo = f"{produto[0]} - {produto[1]}"
+        self.var_busca.set(self.rotulo)
+        self.atualizar(codigo)
+        self.entrada.select_range(0, "end")
+
+    def get(self):
+        """Retorna 'CODIGO - Nome' do item marcado, ou texto vazio."""
+        for p in self.produtos:
+            if p[0] == self.codigo:
+                return f"{p[0]} - {p[1]}"
+        return ""
+
+
+# =====================================================================
+# APLICAÇÃO DESKTOP COM 3 TELAS, CONTROLE DE SESSÃO E ACESSIBILIDADE
 # =====================================================================
 class AplicativoPrototipoEstoque(tk.Tk):
-    """Janela principal com alto contraste, foco visível, atalhos e 3 telas."""
+    """Janela principal com alto contraste, foco visível, sessão administrativa e 3 telas."""
 
-    def __init__(self, repo: RepositorioEstoque):
+    def __init__(self, repo: RepositorioEstoque, seguranca: GerenciadorSeguranca):
         super().__init__()
         self.repo = repo
+        self.seguranca = seguranca
 
-        # Paleta de alto contraste (fundo claro, texto escuro, destaques com texto + símbolo + cor)
+        # Paleta de alto contraste
         self.bg_app = "#F4F6F9"
         self.bg_card = "#FFFFFF"
         self.bg_header = "#102A43"
@@ -253,21 +608,31 @@ class AplicativoPrototipoEstoque(tk.Tk):
 
         self.tamanho_fonte = 11
         self.ultimo_status_msg = "Sistema pronto para consulta e registro no balcao (modo local)."
-        self.ultimo_status_tipo = "ok"  # "ok", "alerta" ou "erro"
+        self.ultimo_status_tipo = "ok"
         self.produto_selecionado = None
 
-        self.title("Prototipo MVP — Controle de Estoque Local (3 Telas)")
-        self.geometry("1180x810")
-        self.minsize(1020, 720)
+        self.title("Prototipo MVP — Controle de Estoque Local (3 Telas + RNF01/RNF02) - VERSAO BUSCA COM ITEM ESCOLHIDO")
+        self.geometry("1180x700")
+        self.minsize(1020, 640)
+        try:
+            self.state("zoomed")  # abre maximizada no Windows
+        except tk.TclError:
+            pass
         self.configure(bg=self.bg_app)
+        self.protocol("WM_DELETE_WINDOW", self._ao_fechar_aplicacao)
 
         self._configurar_estilos()
         self._construir_estrutura_base()
         self._configurar_atalhos()
+        self.atualizar_estado_sessao_ui()
         self.mostrar_tela("tela1")
 
+    def _ao_fechar_aplicacao(self):
+        """Encerra sessão administrativa em memória antes de destruir a janela (RNF01)."""
+        self.seguranca.encerrar_sessao()
+        self.destroy()
+
     def _configurar_estilos(self):
-        """Configura estilos ttk com fontes legíveis e destaque de foco."""
         estilo = ttk.Style(self)
         estilo.theme_use("clam")
 
@@ -289,6 +654,8 @@ class AplicativoPrototipoEstoque(tk.Tk):
             foreground=self.fg_texto,
             relief="flat",
         )
+        estilo.configure("TNotebook", background=self.bg_card)
+        estilo.configure("TNotebook.Tab", font=fonte_negrito, padding=(10, 6))
         estilo.map(
             "Treeview",
             background=[("selected", "#B6D4FE")],
@@ -296,13 +663,11 @@ class AplicativoPrototipoEstoque(tk.Tk):
         )
 
     def _configurar_atalhos(self):
-        """Permite navegação rápida por teclado sem depender apenas do mouse."""
-        self.bind_all("<Control-1>", lambda _e: self.mostrar_tela("tela1"))
-        self.bind_all("<Control-2>", lambda _e: self.mostrar_tela("tela2"))
-        self.bind_all("<Control-3>", lambda _e: self.mostrar_tela("tela3"))
+        self.bind_all("<Control-Key-1>", lambda _e: self.mostrar_tela("tela1"))
+        self.bind_all("<Control-Key-2>", lambda _e: self.mostrar_tela("tela2"))
+        self.bind_all("<Control-Key-3>", lambda _e: self.mostrar_tela("tela3"))
 
     def _criar_botao_acessivel(self, pai, texto, comando, destaque=False):
-        """Cria botão com área clicável ampla, alto contraste e borda visível ao focar."""
         bg_normal = self.cor_primaria if destaque else "#E2E8F0"
         fg_normal = "#FFFFFF" if destaque else self.fg_texto
         bg_foco = "#FFD166"
@@ -325,7 +690,6 @@ class AplicativoPrototipoEstoque(tk.Tk):
             takefocus=True,
         )
 
-        # Destaca visualmente quando o controle recebe foco via teclado (Tab)
         def ao_ganhar_foco(_event, b=btn, cor_f=bg_foco, tx_f=fg_foco):
             b.configure(bg=cor_f, fg=tx_f, bd=3)
 
@@ -337,7 +701,6 @@ class AplicativoPrototipoEstoque(tk.Tk):
         return btn
 
     def _construir_estrutura_base(self):
-        """Monta cabeçalho fixo com navegação entre as 3 telas e ajuste de fonte."""
         barra_topo = tk.Frame(self, bg=self.bg_header, padx=16, pady=10)
         barra_topo.pack(fill="x")
 
@@ -352,7 +715,36 @@ class AplicativoPrototipoEstoque(tk.Tk):
         controles_topo = tk.Frame(barra_topo, bg=self.bg_header)
         controles_topo.pack(side="right")
 
-        btn_menos = tk.Button(
+        self.lbl_sessao_topo = tk.Label(
+            controles_topo,
+            text="Sessao: Balcao (Restrito)",
+            font=("Segoe UI", 10, "bold"),
+            bg="#FFF4E5",
+            fg="#8A2C00",
+            padx=10,
+            pady=4,
+            relief="solid",
+            bd=1,
+        )
+        self.lbl_sessao_topo.pack(side="left", padx=(0, 8))
+
+        self.btn_sessao_topo = tk.Button(
+            controles_topo,
+            text="Entrar Proprietario",
+            command=self._alternar_sessao_proprietario,
+            font=("Segoe UI", 10, "bold"),
+            bg="#FFD166",
+            fg="#102A43",
+            relief="solid",
+            bd=1,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+            takefocus=True,
+        )
+        self.btn_sessao_topo.pack(side="left", padx=(0, 12))
+
+        tk.Button(
             controles_topo,
             text="A- Fonte",
             command=lambda: self.alterar_tamanho_fonte(-1),
@@ -364,10 +756,9 @@ class AplicativoPrototipoEstoque(tk.Tk):
             padx=8,
             pady=4,
             takefocus=True,
-        )
-        btn_menos.pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 6))
 
-        btn_mais = tk.Button(
+        tk.Button(
             controles_topo,
             text="A+ Fonte",
             command=lambda: self.alterar_tamanho_fonte(1),
@@ -379,10 +770,9 @@ class AplicativoPrototipoEstoque(tk.Tk):
             padx=8,
             pady=4,
             takefocus=True,
-        )
-        btn_mais.pack(side="left")
+        ).pack(side="left")
 
-        # Barra de navegação entre as 3 telas obrigatórias
+        # Barra de navegação entre as 3 telas
         nav_frame = tk.Frame(self, bg="#E6ECF2", padx=16, pady=8)
         nav_frame.pack(fill="x")
 
@@ -413,8 +803,139 @@ class AplicativoPrototipoEstoque(tk.Tk):
         for frame in self.frames_telas.values():
             frame.place(relx=0, rely=0, relwidth=1, relheight=1)
 
+    def _alternar_sessao_proprietario(self):
+        """Abre modal de autenticação/configuração ou encerra a sessão administrativa ativa."""
+        if self.seguranca.esta_autenticado_admin():
+            self.seguranca.encerrar_sessao()
+            self.atualizar_estado_sessao_ui()
+            self._set_feedback_tela2(
+                "Sessao do Proprietario encerrada. ENTRADA, reajuste de preco, cadastro e backup bloqueados.",
+                tipo="alerta",
+            )
+            return
+
+        modal = tk.Toplevel(self)
+        modal.title("Autenticacao do Proprietario (RNF01)")
+        modal.geometry("460x380")
+        modal.configure(bg=self.bg_card)
+        modal.transient(self)
+        modal.grab_set()
+
+        primeiro_acesso = not self.repo.possui_proprietario_cadastrado()
+
+        titulo = (
+            "Primeiro Acesso — Definir Senha do Proprietario"
+            if primeiro_acesso
+            else "Desbloquear Acesso Administrativo (Proprietario)"
+        )
+        tk.Label(
+            modal,
+            text=titulo,
+            font=("Segoe UI", 12, "bold"),
+            bg=self.bg_card,
+            fg=self.fg_texto,
+            wraplength=420,
+        ).pack(anchor="w", padx=16, pady=(14, 6))
+
+        subtitulo = (
+            "Nenhuma senha hardcoded existe no sistema. Defina usuario e senha (armazenada com PBKDF2-HMAC-SHA256):"
+            if primeiro_acesso
+            else "Informe a senha do Proprietario para liberar ENTRADA, reajuste de preco, cadastro e backup:"
+        )
+        tk.Label(
+            modal,
+            text=subtitulo,
+            font=("Segoe UI", 10),
+            bg=self.bg_card,
+            fg=self.fg_mutado,
+            wraplength=420,
+            justify="left",
+        ).pack(anchor="w", padx=16, pady=(0, 10))
+
+        ent_usuario = None
+        if primeiro_acesso:
+            tk.Label(modal, text="Usuario administrativo:", font=("Segoe UI", 10, "bold"), bg=self.bg_card).pack(
+                anchor="w", padx=16
+            )
+            ent_usuario = tk.Entry(modal, font=("Segoe UI", 11), relief="solid", bd=2)
+            ent_usuario.insert(0, "proprietario")
+            ent_usuario.pack(fill="x", padx=16, pady=(2, 8))
+
+        tk.Label(modal, text="Senha (campo mascarado):", font=("Segoe UI", 10, "bold"), bg=self.bg_card).pack(
+            anchor="w", padx=16
+        )
+        ent_senha = tk.Entry(modal, show="*", font=("Segoe UI", 11), relief="solid", bd=2)
+        ent_senha.pack(fill="x", padx=16, pady=(2, 8))
+        ent_senha.focus_set()
+
+        ent_confirma = None
+        if primeiro_acesso:
+            tk.Label(modal, text="Confirme a senha:", font=("Segoe UI", 10, "bold"), bg=self.bg_card).pack(
+                anchor="w", padx=16
+            )
+            ent_confirma = tk.Entry(modal, show="*", font=("Segoe UI", 11), relief="solid", bd=2)
+            ent_confirma.pack(fill="x", padx=16, pady=(2, 8))
+
+        lbl_erro_modal = tk.Label(
+            modal,
+            text="",
+            font=("Segoe UI", 9, "bold"),
+            bg=self.bg_card,
+            fg=self.cor_erro_fg,
+            wraplength=420,
+            justify="left",
+        )
+        lbl_erro_modal.pack(anchor="w", padx=16, pady=(2, 6))
+
+        def confirmar_modal(_event=None):
+            if primeiro_acesso:
+                ok, msg = self.repo.configurar_senha_proprietario(
+                    ent_usuario.get(), ent_senha.get(), ent_confirma.get()
+                )
+            else:
+                ok, msg = self.repo.autenticar_proprietario(ent_senha.get())
+
+            if not ok:
+                lbl_erro_modal.configure(text=f"[ERRO] {msg}")
+                return
+
+            self.atualizar_estado_sessao_ui()
+            self._set_feedback_tela2(msg, tipo="ok")
+            modal.destroy()
+
+        ent_senha.bind("<Return>", confirmar_modal)
+        if ent_confirma:
+            ent_confirma.bind("<Return>", confirmar_modal)
+
+        botoes_modal = tk.Frame(modal, bg=self.bg_card)
+        botoes_modal.pack(fill="x", padx=16, pady=(4, 12))
+
+        self._criar_botao_acessivel(botoes_modal, "Confirmar", confirmar_modal, destaque=True).pack(side="left")
+        self._criar_botao_acessivel(botoes_modal, "Cancelar", modal.destroy, destaque=False).pack(
+            side="left", padx=(8, 0)
+        )
+
+    def atualizar_estado_sessao_ui(self):
+        """Atualiza visualmente o status da sessão e habilita/bloqueia controles protegidos."""
+        admin_ativo = self.seguranca.esta_autenticado_admin()
+        if admin_ativo:
+            self.lbl_sessao_topo.configure(
+                text=f"[OK] Proprietario: {self.seguranca.usuario_autenticado}",
+                bg=self.cor_ok_bg,
+                fg=self.cor_ok_fg,
+            )
+            self.btn_sessao_topo.configure(text="Sair / Bloquear", bg="#FDE8E8", fg="#9B1C1C")
+        else:
+            self.lbl_sessao_topo.configure(
+                text="[!] Sessao: Balcao (Admin Bloqueado)",
+                bg=self.cor_alerta_bg,
+                fg=self.cor_alerta_fg,
+            )
+            self.btn_sessao_topo.configure(text="Entrar Proprietario", bg="#FFD166", fg="#102A43")
+
+        self._atualizar_painel_admin()
+
     def alterar_tamanho_fonte(self, delta):
-        """Ajusta o tamanho da fonte entre 10 e 15 pt mantendo layout legível."""
         novo = max(10, min(15, self.tamanho_fonte + delta))
         if novo != self.tamanho_fonte:
             self.tamanho_fonte = novo
@@ -429,10 +950,10 @@ class AplicativoPrototipoEstoque(tk.Tk):
             }
             for f in self.frames_telas.values():
                 f.place(relx=0, rely=0, relwidth=1, relheight=1)
+            self.atualizar_estado_sessao_ui()
             self.mostrar_tela(tela_atual)
 
     def mostrar_tela(self, chave_tela):
-        """Exibe a tela selecionada e atualiza seus dados."""
         for chave, frame in self.frames_telas.items():
             if chave == chave_tela:
                 frame.tkraise()
@@ -490,12 +1011,19 @@ class AplicativoPrototipoEstoque(tk.Tk):
             controles,
             textvariable=self.var_busca,
             font=("Segoe UI", self.tamanho_fonte),
-            width=28,
+            width=40,
             relief="solid",
             bd=2,
             takefocus=True,
         )
         entrada_busca.pack(side="left", padx=(0, 8), ipady=4)
+        entrada_busca.bind(
+            "<FocusIn>", lambda _e: entrada_busca.after_idle(lambda: entrada_busca.select_range(0, "end")))
+        self.entrada_busca_t1 = entrada_busca
+        self.texto_escolhido_t1 = None
+        self._criar_botao_acessivel(
+            controles, "Vender Selecionado >", self._vender_selecionado, destaque=True
+        ).pack(side="left", padx=(0, 12))
         entrada_busca.bind("<KeyRelease>", lambda _e: self.atualizar_tabela_tela1())
 
         self.var_apenas_alerta = tk.BooleanVar(value=False)
@@ -516,11 +1044,7 @@ class AplicativoPrototipoEstoque(tk.Tk):
             controles, "Limpar Filtro", self._limpar_filtro_tela1, destaque=False
         ).pack(side="left", padx=(0, 8))
 
-        self._criar_botao_acessivel(
-            controles, "Movimentar / Cadastrar", lambda: self.mostrar_tela("tela2"), destaque=True
-        ).pack(side="right")
 
-        # Tabela de produtos
         tabela_card = tk.Frame(frame, bg=self.bg_card, padx=10, pady=8, relief="solid", bd=1)
         tabela_card.pack(fill="both", expand=True, pady=(0, 8))
 
@@ -541,19 +1065,22 @@ class AplicativoPrototipoEstoque(tk.Tk):
         self.tree_produtos.tag_configure("alerta", background=self.cor_alerta_bg, foreground=self.cor_alerta_fg)
         self.tree_produtos.tag_configure("ok", background=self.cor_ok_bg, foreground=self.cor_ok_fg)
         self.tree_produtos.bind("<<TreeviewSelect>>", self._ao_selecionar_produto_tela1)
+        # Atalhos de venda: duplo clique na linha, ou Enter na tabela e no campo de busca
+        self.tree_produtos.bind("<Double-1>", self._ao_duplo_clique_tela1)
+        self.tree_produtos.bind("<Return>", self._vender_selecionado)
+        entrada_busca.bind("<Return>", self._vender_selecionado)
 
         rolagem = ttk.Scrollbar(tabela_card, orient="vertical", command=self.tree_produtos.yview)
         self.tree_produtos.configure(yscrollcommand=rolagem.set)
         self.tree_produtos.pack(side="left", fill="both", expand=True)
         rolagem.pack(side="right", fill="y")
 
-        # Rodapé da Tela 1 com ações diretas
         rodape = tk.Frame(frame, bg=self.bg_card, padx=14, pady=8, relief="solid", bd=1)
         rodape.pack(fill="x", side="bottom")
 
         self.lbl_item_selecionado = tk.Label(
             rodape,
-            text="Item selecionado: nenhum (selecione uma linha para movimentar direto).",
+            text="Duplo clique no produto (ou Enter) para vender.",
             font=("Segoe UI", self.tamanho_fonte, "bold"),
             bg=self.bg_card,
             fg=self.fg_texto,
@@ -565,13 +1092,15 @@ class AplicativoPrototipoEstoque(tk.Tk):
         ).pack(side="right", padx=(8, 0))
 
         self._criar_botao_acessivel(
-            rodape, "Backup Local (.db)", self._acao_backup_local, destaque=False
+            rodape, "Backup Local (Admin)", self._acao_backup_local, destaque=False
         ).pack(side="right")
 
         return frame
 
     def _limpar_filtro_tela1(self):
         self.var_busca.set("")
+        self.texto_escolhido_t1 = None
+        self.produto_selecionado = None
         self.var_apenas_alerta.set(False)
         self.atualizar_tabela_tela1()
 
@@ -582,17 +1111,45 @@ class AplicativoPrototipoEstoque(tk.Tk):
         valores = self.tree_produtos.item(selecao[0], "values")
         if valores:
             self.produto_selecionado = valores[0]
+            # Mostra na caixa de busca qual item foi escolhido
+            self.texto_escolhido_t1 = f"{valores[0]} - {valores[1]}"
+            self.var_busca.set(self.texto_escolhido_t1)
+            self.entrada_busca_t1.select_range(0, "end")
             self.lbl_item_selecionado.configure(
                 text=f"Item selecionado: {valores[0]} — {valores[1]} (Estoque: {valores[3]} un.)"
             )
 
+    def _ao_duplo_clique_tela1(self, event):
+        linha = self.tree_produtos.identify_row(event.y)
+        if linha:  # ignora duplo clique no cabecalho ou em area vazia
+            self.tree_produtos.selection_set(linha)
+            self._vender_selecionado()
+
+    def _vender_selecionado(self, _event=None):
+        """Leva o produto da Tela 1 direto para a venda no balcao, sem nova busca."""
+        selecao = self.tree_produtos.selection()
+        linhas = self.tree_produtos.get_children()
+        if not selecao and len(linhas) == 1:
+            selecao = linhas
+        if not selecao:
+            self.lbl_item_selecionado.configure(
+                text="[!] Clique no produto na tabela antes de vender.")
+            return "break"
+        self.produto_selecionado = self.tree_produtos.item(selecao[0], "values")[0]
+        self.entrada_qtd_mov.delete(0, "end")
+        self.combo_produto_mov.escolher(self.produto_selecionado)
+        self.mostrar_tela("tela2")
+        self._set_feedback_tela2("Produto selecionado. Digite a quantidade e aperte Enter.", tipo="ok")
+        self.entrada_qtd_mov.focus_set()
+        return "break"
+
     def atualizar_tabela_tela1(self):
-        """Recarrega a tabela de produtos aplicando o filtro atual."""
         for item in self.tree_produtos.get_children():
             self.tree_produtos.delete(item)
 
+        escolhido = bool(self.texto_escolhido_t1) and self.var_busca.get() == self.texto_escolhido_t1
         itens = self.repo.listar_produtos(
-            termo_busca=self.var_busca.get(),
+            termo_busca="" if escolhido else self.var_busca.get(),
             apenas_alerta=self.var_apenas_alerta.get(),
         )
         for codigo, nome, preco, est_atual, est_min in itens:
@@ -610,197 +1167,211 @@ class AplicativoPrototipoEstoque(tk.Tk):
                 tags=(tag,),
             )
 
+        if escolhido:
+            for linha in self.tree_produtos.get_children():
+                if self.tree_produtos.item(linha, "values")[0] == self.texto_escolhido_t1.split(" - ", 1)[0]:
+                    self.tree_produtos.selection_set(linha)
+                    self.tree_produtos.see(linha)
+                    break
+
     # =================================================================
-    # TELA 2 — EXECUÇÃO CENTRAL: CADASTRO E MOVIMENTAÇÃO DE ESTOQUE
+    # TELA 2 — EXECUÇÃO CENTRAL: MOVIMENTAÇÃO, REAJUSTE E CADASTRO
     # =================================================================
     def _construir_tela2(self, pai):
         frame = tk.Frame(pai, bg=self.bg_app)
+        fonte = ("Segoe UI", self.tamanho_fonte)
+        negrito = ("Segoe UI", self.tamanho_fonte, "bold")
 
-        cab = tk.Frame(frame, bg=self.bg_card, padx=14, pady=8, relief="solid", bd=1)
-        cab.pack(fill="x", pady=(0, 8))
-
-        tk.Label(
-            cab,
-            text="Tela 2 — Execucao Central: Movimentacao de Estoque e Cadastro de Produto",
-            font=("Segoe UI", self.tamanho_fonte + 2, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w")
-
-        tk.Label(
-            cab,
-            text="Registre entradas ou vendas (saidas) com validacao de regras ou cadastre um novo produto com rotulos claros.",
-            font=("Segoe UI", self.tamanho_fonte),
-            bg=self.bg_card,
-            fg=self.fg_mutado,
-        ).pack(anchor="w")
-
-        colunas_frame = tk.Frame(frame, bg=self.bg_app)
-        colunas_frame.pack(fill="both", expand=True)
-        colunas_frame.columnconfigure(0, weight=1)
-        colunas_frame.columnconfigure(1, weight=1)
-
-        # Coluna esquerda: Movimentação (RF03)
-        card_mov = tk.Frame(colunas_frame, bg=self.bg_card, padx=14, pady=12, relief="solid", bd=1)
-        card_mov.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-
-        tk.Label(
-            card_mov,
-            text="Registrar Entrada ou Saida (RF03)",
-            font=("Segoe UI", self.tamanho_fonte + 1, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w", pady=(0, 8))
-
-        tk.Label(
-            card_mov,
-            text="Produto (digite codigo/nome ou clique na seta):",
-            font=("Segoe UI", self.tamanho_fonte, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w")
-        self.combo_produto_mov = ttk.Combobox(card_mov, state="normal", font=("Segoe UI", self.tamanho_fonte))
-        self.combo_produto_mov.pack(fill="x", pady=(2, 8), ipady=4)
-        self.combo_produto_mov.bind("<KeyRelease>", self._ao_digitar_produto_mov)
-        self.combo_produto_mov.bind("<Button-1>", self._ao_clicar_produto_mov)
-
-        tk.Label(
-            card_mov,
-            text="Tipo de movimentacao:",
-            font=("Segoe UI", self.tamanho_fonte, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w")
-        self.combo_tipo_mov = ttk.Combobox(
-            card_mov,
-            values=["SAIDA", "ENTRADA"],
-            state="readonly",
-            font=("Segoe UI", self.tamanho_fonte),
-        )
-        self.combo_tipo_mov.set("SAIDA")
-        self.combo_tipo_mov.pack(fill="x", pady=(2, 6), ipady=3)
-
-        tk.Label(
-            card_mov,
-            text="Quantidade (unidades inteiras):",
-            font=("Segoe UI", self.tamanho_fonte, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w")
-        self.entrada_qtd_mov = tk.Entry(card_mov, font=("Segoe UI", self.tamanho_fonte), relief="solid", bd=2)
-        self.entrada_qtd_mov.pack(fill="x", pady=(2, 6), ipady=3)
-
-        tk.Label(
-            card_mov,
-            text="Observacao da operacao:",
-            font=("Segoe UI", self.tamanho_fonte, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w")
-        self.entrada_obs_mov = tk.Entry(card_mov, font=("Segoe UI", self.tamanho_fonte), relief="solid", bd=2)
-        self.entrada_obs_mov.insert(0, "Venda balcao / reposicao")
-        self.entrada_obs_mov.pack(fill="x", pady=(2, 8), ipady=3)
-
-        self._criar_botao_acessivel(
-            card_mov, "Confirmar Movimentacao", self._acao_confirmar_movimentacao, destaque=True
-        ).pack(fill="x")
-
-        # Coluna direita: Cadastro de Produto (RF01)
-        card_cad = tk.Frame(colunas_frame, bg=self.bg_card, padx=14, pady=10, relief="solid", bd=1)
-        card_cad.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-
-        tk.Label(
-            card_cad,
-            text="Cadastrar Novo Produto (RF01)",
-            font=("Segoe UI", self.tamanho_fonte + 1, "bold"),
-            bg=self.bg_card,
-            fg=self.fg_texto,
-        ).pack(anchor="w", pady=(0, 6))
-
-        def criar_campo_cadastro(rotulo_texto, valor_padrao=""):
-            tk.Label(
-                card_cad,
-                text=rotulo_texto,
-                font=("Segoe UI", self.tamanho_fonte, "bold"),
-                bg=self.bg_card,
-                fg=self.fg_texto,
-            ).pack(anchor="w")
-            campo = tk.Entry(card_cad, font=("Segoe UI", self.tamanho_fonte), relief="solid", bd=2)
-            if valor_padrao:
-                campo.insert(0, valor_padrao)
-            campo.pack(fill="x", pady=(2, 4), ipady=2)
-            return campo
-
-        self.cad_codigo = criar_campo_cadastro("Codigo do produto (ex.: COD-007):", "COD-007")
-        self.cad_nome = criar_campo_cadastro("Nome / especificacao do produto:", "Parafuso Frances 1/4 x 50 mm")
-        self.cad_preco = criar_campo_cadastro("Preco unitario (R$):", "0.55")
-        self.cad_estoque_ini = criar_campo_cadastro("Estoque inicial (unidades):", "150")
-        self.cad_estoque_min = criar_campo_cadastro("Estoque minimo de alerta (unidades):", "100")
-
-        self._criar_botao_acessivel(
-            card_cad, "Salvar Novo Produto", self._acao_salvar_produto, destaque=False
-        ).pack(fill="x", pady=(6, 0))
-
-        # Faixa de feedback ampliada com orientação clara de causa e correção
         self.lbl_feedback_tela2 = tk.Label(
-            frame,
-            text="Pronto para registrar movimentacoes ou novos produtos.",
-            font=("Segoe UI", self.tamanho_fonte + 1, "bold"),
-            bg=self.cor_ok_bg,
-            fg=self.cor_ok_fg,
-            padx=16,
-            pady=18,
-            height=3,
-            relief="solid",
-            bd=2,
-            wraplength=1080,
-            justify="left",
-        )
-        self.lbl_feedback_tela2.pack(fill="x", side="bottom", pady=(10, 0))
+            frame, text="Pronto para registrar vendas.", font=negrito,
+            bg=self.cor_ok_bg, fg=self.cor_ok_fg, padx=12, pady=8,
+            relief="solid", bd=1, wraplength=1000)
+        self.lbl_feedback_tela2.pack(fill="x", side="bottom", pady=(8, 0))
 
+        colunas = tk.Frame(frame, bg=self.bg_app)
+        colunas.pack(fill="both", expand=True)
+        colunas.columnconfigure(0, weight=1, uniform="col")
+        colunas.columnconfigure(1, weight=1, uniform="col")
+        colunas.rowconfigure(0, weight=1)
+
+        def rotulo(pai_w, texto):
+            tk.Label(pai_w, text=texto, font=negrito, bg=self.bg_card,
+                     fg=self.fg_texto).pack(anchor="w", pady=(4, 0))
+
+        def campo(pai_w, texto):
+            rotulo(pai_w, texto)
+            e = tk.Entry(pai_w, font=fonte, relief="solid", bd=2)
+            e.pack(fill="x", ipady=2)
+            return e
+
+
+        balcao = tk.Frame(colunas, bg=self.bg_card, padx=16, pady=10, relief="solid", bd=1)
+        balcao.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        tk.Label(balcao, text="Balcao: Registrar Venda", bg=self.bg_card, fg=self.fg_texto,
+                 font=("Segoe UI", self.tamanho_fonte + 2, "bold")).pack(anchor="w")
+
+        self.combo_produto_mov = BuscaProduto(balcao, self, self._atualizar_total_venda, linhas=4)
+        self.combo_produto_mov.pack(fill="x")
+        self.entrada_qtd_mov = campo(balcao, "Quantidade vendida:")
+        self.entrada_qtd_mov.bind("<KeyRelease>", self._atualizar_total_venda)
+        self.entrada_qtd_mov.bind("<Return>", lambda _e: self._acao_confirmar_movimentacao())
+        self.entrada_obs_mov = campo(balcao, "Observacao:")
+        self.entrada_obs_mov.insert(0, "Venda balcao")
+        self.lbl_total_venda = tk.Label(
+            balcao, text="TOTAL: R$ 0,00", font=("Segoe UI", self.tamanho_fonte + 3, "bold"),
+            bg=self.cor_ok_bg, fg=self.cor_ok_fg, relief="solid", bd=1, pady=6)
+        self.lbl_total_venda.pack(fill="x", pady=(10, 0))
+        self._criar_botao_acessivel(balcao, "Confirmar Venda", self._acao_confirmar_movimentacao,
+                                    destaque=True).pack(fill="x", pady=(8, 0))
+
+        admin = tk.Frame(colunas, bg=self.bg_card, padx=16, pady=10, relief="solid", bd=1)
+        admin.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+        tk.Label(admin, text="Administracao (Proprietario)", bg=self.bg_card, fg=self.fg_texto,
+                 font=("Segoe UI", self.tamanho_fonte + 2, "bold")).pack(anchor="w", pady=(0, 8))
+
+        self.painel_bloqueado = tk.Frame(admin, bg=self.cor_alerta_bg, padx=20, pady=30)
+        tk.Label(self.painel_bloqueado,
+                 text="Area restrita.\nEntre com a senha para adicionar pecas,\ncadastrar produtos ou alterar precos.",
+                 font=negrito, bg=self.cor_alerta_bg, fg=self.cor_alerta_fg).pack(pady=(0, 14))
+        self._criar_botao_acessivel(self.painel_bloqueado, "Entrar como Proprietario",
+                                    self._alternar_sessao_proprietario, destaque=True).pack()
+
+        # Menu proprio de abas: 5 botoes de mesma largura ocupando a linha inteira
+        self.area_admin = tk.Frame(admin, bg=self.bg_card)
+        barra_abas = tk.Frame(self.area_admin, bg=self.bg_card)
+        barra_abas.pack(fill="x", pady=(0, 4))
+        estilo = ttk.Style(self)
+        estilo.layout("SemAbas.TNotebook.Tab", [])
+        self.abas_admin = ttk.Notebook(self.area_admin, style="SemAbas.TNotebook")
+        self.abas_admin.pack(fill="both", expand=True)
+        botoes_abas = []
+
+        def destacar_aba(indice):
+            for i, botao in enumerate(botoes_abas):
+                ativo = i == indice
+                botao.configure(bg=self.cor_primaria if ativo else "#E2E8F0",
+                                fg="#FFFFFF" if ativo else self.fg_texto)
+
+        def abrir_aba(indice):
+            self.abas_admin.select(indice)
+            destacar_aba(indice)
+
+        titulos = ("ENTRADA\nPEÇAS", "CADASTRAR\nPRODUTO", "ALTERAR\nPREÇO",
+                   "EXCLUIR\nPRODUTO", "ALTERAR\nSENHA")
+        for i, titulo in enumerate(titulos):
+            botao = tk.Button(barra_abas, text=titulo, command=lambda n=i: abrir_aba(n),
+                              font=("Segoe UI", self.tamanho_fonte - 2, "bold"),
+                              relief="solid", bd=1, padx=2, pady=4, cursor="hand2")
+            botao.grid(row=0, column=i, sticky="nsew", padx=(0 if i == 0 else 2, 0))
+            barra_abas.columnconfigure(i, weight=1, uniform="abas")
+            botoes_abas.append(botao)
+        destacar_aba(0)
+
+        def nova_aba(titulo):
+            aba = tk.Frame(self.abas_admin, bg=self.bg_card, padx=12, pady=6)
+            self.abas_admin.add(aba, text=titulo)
+            return aba
+
+        aba = nova_aba("Entrada")
+        self.combo_produto_entrada = BuscaProduto(aba, self)
+        self.combo_produto_entrada.pack(fill="x")
+        self.entrada_qtd_entrada = campo(aba, "Quantidade recebida:")
+        self.entrada_obs_entrada = campo(aba, "Observacao:")
+        self.entrada_obs_entrada.insert(0, "Compra / reposicao")
+        self._criar_botao_acessivel(aba, "Adicionar ao Estoque", self._acao_entrada_estoque,
+                                    destaque=True).pack(fill="x", pady=(12, 0))
+
+        aba = nova_aba("Cadastrar")
+        self.cad_codigo = campo(aba, "Codigo (ex.: COD-010):")
+        self.cad_nome = campo(aba, "Nome / especificacao:")
+        self.cad_preco = campo(aba, "Preco unitario (R$):")
+        self.cad_estoque_ini = campo(aba, "Estoque inicial:")
+        self.cad_estoque_min = campo(aba, "Estoque minimo:")
+        self._criar_botao_acessivel(aba, "Salvar Novo Produto", self._acao_salvar_produto,
+                                    destaque=True).pack(fill="x", pady=(8, 0))
+
+        aba = nova_aba("Preco")
+        self.combo_produto_preco = BuscaProduto(aba, self, self._ao_selecionar_produto_preco)
+        self.combo_produto_preco.pack(fill="x")
+        self.entrada_novo_preco = campo(aba, "Novo preco (R$):")
+        self.entrada_novo_min = campo(aba, "Estoque minimo:")
+        self._criar_botao_acessivel(aba, "Salvar Alteracao", self._acao_atualizar_preco,
+                                    destaque=True).pack(fill="x", pady=(12, 0))
+
+        aba = nova_aba("Excluir")
+        self.busca_excluir = BuscaProduto(aba, self, linhas=5)
+        self.busca_excluir.pack(fill="x")
+        tk.Label(aba, text="[!] A exclusao remove o produto e seu estoque do cadastro.",
+                 font=negrito, bg=self.cor_alerta_bg, fg=self.cor_alerta_fg,
+                 wraplength=440).pack(fill="x", pady=(10, 0), ipady=4)
+        self._criar_botao_acessivel(aba, "Excluir Produto", self._acao_excluir_produto,
+                                    destaque=True).pack(fill="x", pady=(12, 0))
+
+        aba = nova_aba("Senha")
+        self.senha_atual = campo(aba, "Senha atual:")
+        self.senha_nova = campo(aba, "Nova senha (minimo 6 caracteres):")
+        self.senha_confirma = campo(aba, "Confirme a nova senha:")
+        for e in (self.senha_atual, self.senha_nova, self.senha_confirma):
+            e.configure(show="*")
+        self._criar_botao_acessivel(aba, "Alterar Senha", self._acao_alterar_senha,
+                                    destaque=True).pack(fill="x", pady=(12, 0))
         return frame
 
-    def _ao_clicar_produto_mov(self, _event=None):
-        """Recarrega todas as opções se o campo estiver vazio ao clicar."""
-        texto = self.combo_produto_mov.get().strip()
-        if not texto:
-            produtos = self.repo.listar_produtos()
-            self.combo_produto_mov["values"] = [
-                f"{cod} - {nome} (Estoque: {est} un.)" for cod, nome, _, est, _ in produtos
-            ]
+    @staticmethod
+    def _formatar_reais(valor):
+        return "R$ " + f"{valor:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
 
-    def _ao_digitar_produto_mov(self, event):
-        """Filtra a lista suspensa enquanto o usuário digita dentro do próprio campo."""
-        if event.keysym in ("Up", "Down", "Left", "Right", "Return", "Tab", "Escape"):
+    def _atualizar_total_venda(self, _event=None):
+        """Mostra preco x quantidade antes da confirmacao da venda."""
+        # Os campos ainda nao existem enquanto a tela esta sendo montada
+        if not hasattr(self, "lbl_total_venda"):
             return
+        busca = self.combo_produto_mov
+        produto = next((p for p in busca.produtos if p[0] == busca.codigo), None)
+        texto_qtd = self.entrada_qtd_mov.get().strip()
+        texto, bg, fg = "TOTAL: R$ 0,00", self.cor_ok_bg, self.cor_ok_fg
+        if produto:
+            preco, estoque = produto[2], produto[3]
+            try:
+                quantidade = int(texto_qtd) if texto_qtd else 0
+            except ValueError:
+                quantidade = -1
+            if quantidade < 0:
+                texto, bg, fg = "[ERRO] Quantidade invalida", self.cor_erro_bg, self.cor_erro_fg
+            elif quantidade > estoque:
+                texto, bg, fg = (f"[!] Estoque insuficiente: {estoque} un.",
+                                 self.cor_erro_bg, self.cor_erro_fg)
+            else:
+                texto = (f"TOTAL: {quantidade} x {self._formatar_reais(preco)} = "
+                         f"{self._formatar_reais(quantidade * preco)}")
+        self.lbl_total_venda.configure(text=texto, bg=bg, fg=fg)
 
-        termo = self.combo_produto_mov.get().strip()
-        if " - " in termo and "(Estoque:" in termo:
-            return
+    def _atualizar_painel_admin(self):
+        if self.seguranca.esta_autenticado_admin():
+            self.painel_bloqueado.pack_forget()
+            self.area_admin.pack(fill="both", expand=True)
+        else:
+            self._limpar_campos_senha()
+            self.area_admin.pack_forget()
+            self.painel_bloqueado.pack(fill="x")
 
-        correspondencias = self.repo.listar_produtos(termo_busca=termo)
-        opcoes = [f"{cod} - {nome} (Estoque: {est} un.)" for cod, nome, _, est, _ in correspondencias]
-        self.combo_produto_mov["values"] = opcoes
-
-        if opcoes and termo:
-            self.combo_produto_mov.tk.call("ttk::combobox::Post", self.combo_produto_mov._w)
-            self.combo_produto_mov.focus_set()
-            self.combo_produto_mov.icursor(tk.END)
+    def _ao_selecionar_produto_preco(self, _event=None):
+        """Preenche preco e estoque minimo do produto marcado na busca."""
+        self.entrada_novo_preco.delete(0, "end")
+        self.entrada_novo_min.delete(0, "end")
+        codigo = self.combo_produto_preco.codigo
+        for cod, _, preco, _, est_min in self.repo.listar_produtos():
+            if cod == codigo:
+                self.entrada_novo_preco.insert(0, f"{preco:.2f}")
+                self.entrada_novo_min.insert(0, str(est_min))
+                break
 
     def sincronizar_combos_tela2(self):
-        """Atualiza a lista de produtos na movimentação e pré-seleciona item da Tela 1."""
-        produtos = self.repo.listar_produtos()
-        opcoes = [f"{cod} - {nome} (Estoque: {est} un.)" for cod, nome, _, est, _ in produtos]
-        self.combo_produto_mov["values"] = opcoes
-
-        if opcoes:
-            indice_alvo = 0
-            if self.produto_selecionado:
-                for idx, cod, *_ in [(i, *p) for i, p in enumerate(produtos)]:
-                    if cod == self.produto_selecionado:
-                        indice_alvo = idx
-                        break
-            self.combo_produto_mov.current(indice_alvo)
+        for busca in (self.combo_produto_mov, self.combo_produto_entrada, self.combo_produto_preco):
+            busca.atualizar(self.produto_selecionado)
+        # Na exclusao nada vem marcado automaticamente a partir de outras telas
+        self.busca_excluir.atualizar(None)
+        self._atualizar_total_venda()
 
     def _set_feedback_tela2(self, mensagem, tipo="ok"):
         if tipo == "erro":
@@ -812,50 +1383,108 @@ class AplicativoPrototipoEstoque(tk.Tk):
         self.ultimo_status_msg = mensagem
         self.ultimo_status_tipo = tipo
 
-    def _acao_confirmar_movimentacao(self):
-        selecao = self.combo_produto_mov.get().strip()
-        if not selecao:
-            self._set_feedback_tela2("Digite ou selecione um produto na lista antes de confirmar.", tipo="erro")
+    def _movimentar(self, combo, entrada_qtd, entrada_obs, tipo):
+        selecao = combo.get()
+        if " - " not in selecao:
+            self._set_feedback_tela2("Selecione um produto na lista.", tipo="erro")
             return
-
-        if " - " in selecao:
-            codigo = selecao.split(" - ", 1)[0].strip().upper()
-        else:
-            correspondencias = self.repo.listar_produtos(termo_busca=selecao)
-            if len(correspondencias) == 1:
-                codigo = correspondencias[0][0]
-            elif len(correspondencias) > 1:
-                self._set_feedback_tela2(
-                    f"Encontrados {len(correspondencias)} itens para '{selecao}'. Clique na seta e escolha o item exato.",
-                    tipo="erro",
-                )
-                return
-            else:
-                codigo = selecao.upper()
-
-        tipo = self.combo_tipo_mov.get().strip()
-        obs = self.entrada_obs_mov.get()
-
         try:
-            quantidade = int(self.entrada_qtd_mov.get().strip())
+            quantidade = int(entrada_qtd.get().strip())
         except ValueError:
+            self._set_feedback_tela2("A quantidade deve ser um numero inteiro.", tipo="erro")
+            return
+        codigo = selecao.split(" - ", 1)[0]
+        ok, msg = self.repo.registrar_movimentacao(codigo, tipo, quantidade, entrada_obs.get())
+        if not ok:
+            self._set_feedback_tela2(msg, tipo="erro")
+            return
+        self._set_feedback_tela2(msg, tipo="alerta" if "ESTOQUE MINIMO ATINGIDO" in msg else "ok")
+        entrada_qtd.delete(0, "end")
+        self.produto_selecionado = codigo
+        self.sincronizar_combos_tela2()
+
+    def _acao_confirmar_movimentacao(self):
+        self._movimentar(self.combo_produto_mov, self.entrada_qtd_mov, self.entrada_obs_mov, "SAIDA")
+
+    def _acao_entrada_estoque(self):
+        self._movimentar(self.combo_produto_entrada, self.entrada_qtd_entrada,
+                         self.entrada_obs_entrada, "ENTRADA")
+
+    def _acao_atualizar_preco(self):
+        if not self.seguranca.esta_autenticado_admin():
             self._set_feedback_tela2(
-                "A quantidade deve ser um numero inteiro (ex.: 10). Corrija o campo de quantidade.",
+                "Acesso negado (RNF01): clique em 'Entrar Proprietario' no topo para alterar precos.",
                 tipo="erro",
             )
             return
 
-        ok, msg = self.repo.registrar_movimentacao(codigo, tipo, quantidade, obs)
+        selecao = self.combo_produto_preco.get().strip()
+        if " - " not in selecao:
+            self._set_feedback_tela2("Selecione um produto cadastrado na lista de reajuste.", tipo="erro")
+            return
+        codigo = selecao.split(" - ", 1)[0].strip().upper()
+
+        try:
+            novo_preco = float(self.entrada_novo_preco.get().strip().replace(",", "."))
+            novo_min = int(self.entrada_novo_min.get().strip())
+        except ValueError:
+            self._set_feedback_tela2(
+                "Informe um preco valido (ex.: 0.65) e um estoque minimo inteiro (ex.: 200).",
+                tipo="erro",
+            )
+            return
+
+        ok, msg = self.repo.atualizar_preco_e_minimo(codigo, novo_preco, novo_min)
         if not ok:
             self._set_feedback_tela2(msg, tipo="erro")
             return
 
-        tipo_banner = "alerta" if "ESTOQUE MINIMO ATINGIDO" in msg else "ok"
-        self._set_feedback_tela2(msg, tipo=tipo_banner)
-        self.entrada_qtd_mov.delete(0, "end")
+        self._set_feedback_tela2(msg, tipo="ok")
+        self.produto_selecionado = codigo
         self.sincronizar_combos_tela2()
 
+    def _acao_excluir_produto(self):
+        codigo = self.busca_excluir.codigo
+        if not codigo:
+            self._set_feedback_tela2("Busque e clique no produto que deseja excluir.", tipo="erro")
+            return
+        produto = next((p for p in self.busca_excluir.produtos if p[0] == codigo), None)
+        if not messagebox.askyesno(
+                "Confirmar exclusao",
+                f"Excluir {codigo} - {produto[1]}?\nEstoque atual: {produto[3]} un.\n\n"
+                "Essa acao nao pode ser desfeita.",
+                icon="warning", default="no", parent=self):
+            return
+        ok, msg = self.repo.excluir_produto(codigo)
+        self._set_feedback_tela2(msg, tipo="ok" if ok else "erro")
+        if ok:
+            self.produto_selecionado = None
+            for busca in (self.combo_produto_mov, self.combo_produto_entrada,
+                          self.combo_produto_preco, self.busca_excluir):
+                busca.codigo = None
+                busca.var_busca.set("")
+            self._ao_selecionar_produto_preco()
+            self.sincronizar_combos_tela2()
+
+    def _limpar_campos_senha(self):
+        for e in (self.senha_atual, self.senha_nova, self.senha_confirma):
+            e.delete(0, "end")
+
+    def _acao_alterar_senha(self):
+        ok, msg = self.repo.alterar_senha_proprietario(
+            self.senha_atual.get(), self.senha_nova.get(), self.senha_confirma.get())
+        self._set_feedback_tela2(msg, tipo="ok" if ok else "erro")
+        if ok:
+            self._limpar_campos_senha()
+
     def _acao_salvar_produto(self):
+        if not self.seguranca.esta_autenticado_admin():
+            self._set_feedback_tela2(
+                "Acesso negado (RNF01): clique em 'Entrar Proprietario' no topo para liberar o cadastro de produtos.",
+                tipo="erro",
+            )
+            return
+
         codigo = self.cad_codigo.get()
         nome = self.cad_nome.get()
         obs_erro = "Verifique os campos numericos: use ponto ou virgula para preco (ex.: 0.55) e inteiros para estoque."
@@ -874,6 +1503,9 @@ class AplicativoPrototipoEstoque(tk.Tk):
             return
 
         self._set_feedback_tela2(msg, tipo="ok")
+        for e in (self.cad_codigo, self.cad_nome, self.cad_preco,
+                  self.cad_estoque_ini, self.cad_estoque_min):
+            e.delete(0, "end")
         self.sincronizar_combos_tela2()
 
     # =================================================================
@@ -919,7 +1551,6 @@ class AplicativoPrototipoEstoque(tk.Tk):
         meio.columnconfigure(0, weight=1)
         meio.columnconfigure(1, weight=1)
 
-        # Painel de alertas de estoque mínimo
         painel_alertas = tk.Frame(meio, bg=self.bg_card, padx=12, pady=10, relief="solid", bd=1)
         painel_alertas.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
 
@@ -942,7 +1573,6 @@ class AplicativoPrototipoEstoque(tk.Tk):
         )
         self.lista_alertas.pack(fill="both", expand=True)
 
-        # Painel de histórico recente
         painel_hist = tk.Frame(meio, bg=self.bg_card, padx=12, pady=10, relief="solid", bd=1)
         painel_hist.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
 
@@ -977,7 +1607,7 @@ class AplicativoPrototipoEstoque(tk.Tk):
         ).pack(side="left")
 
         self._criar_botao_acessivel(
-            acoes_t3, "Executar Backup Local", self._acao_backup_local, destaque=False
+            acoes_t3, "Executar Backup Local (Admin)", self._acao_backup_local, destaque=False
         ).pack(side="right")
 
         return frame
@@ -990,7 +1620,6 @@ class AplicativoPrototipoEstoque(tk.Tk):
         self.mostrar_tela("tela3")
 
     def atualizar_tela3(self):
-        """Atualiza banner de resultado, lista de alertas e histórico recente."""
         if self.ultimo_status_tipo == "erro":
             self.banner_resultado_tela3.configure(
                 text=f"[ERRO] Ultimo resultado: {self.ultimo_status_msg}",
@@ -1024,7 +1653,7 @@ class AplicativoPrototipoEstoque(tk.Tk):
 
         self.lista_historico.delete(0, "end")
         for cod, nome, tipo, qtd, est_res, data_hora, obs in historico:
-            sinal = "+" if tipo == "ENTRADA" else "-"
+            sinal = {"ENTRADA": "+", "SAIDA": "-", "EXCLUSAO": "-"}.get(tipo, "")
             hora_curta = data_hora.split(" ")[-1] if " " in data_hora else data_hora
             self.lista_historico.insert(
                 "end",
@@ -1037,8 +1666,9 @@ class AplicativoPrototipoEstoque(tk.Tk):
 # =====================================================================
 def main():
     try:
-        repositorio = RepositorioEstoque()
-        app = AplicativoPrototipoEstoque(repositorio)
+        seguranca = GerenciadorSeguranca()
+        repositorio = RepositorioEstoque(seguranca)
+        app = AplicativoPrototipoEstoque(repositorio, seguranca)
         app.mainloop()
     except Exception as exc:
         print(f"Falha ao iniciar o prototipo local: {exc}")
