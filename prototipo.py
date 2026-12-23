@@ -8,8 +8,7 @@ import time
 import tkinter as tk
 from datetime import datetime
 from tkinter import messagebox, ttk
-
-
+   
 # =====================================================================
 # CAMADA DE SEGURANÇA E AUTENTICAÇÃO (RNF01 — PBKDF2-HMAC-SHA256)
 # =====================================================================
@@ -291,7 +290,6 @@ class RepositorioEstoque:
         for palavra in palavras:
             condicoes.append("(codigo LIKE ? OR nome LIKE ?)")
             parametros += [f"%{palavra}%", f"%{palavra}%"]
-        # Apenas trechos fixos entram no SQL; o texto digitado vai como parametro (RNF02)
         with self._conectar() as conn:
             return conn.execute(
                 "SELECT codigo, nome, preco_unitario, estoque_atual, estoque_minimo "
