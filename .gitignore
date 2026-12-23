@@ -1,0 +1,6 @@
+*.db
+backups_locais/
+build/
+dist/
+*.spec
+__pycache__/

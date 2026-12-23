@@ -14,6 +14,8 @@ python prototipo.py
 
 ## Acesso do administrador (somente para avaliação)
 Na tela inicial, clique em "Entrar Proprietario".
-Senha: projetocod
+
+Senha: senhateste123
+
 
 Os dados do banco são fictícios.
